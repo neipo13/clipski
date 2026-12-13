@@ -26,6 +26,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -67,6 +68,12 @@ enum class ExportPreset {
 static Uint32 g_wakeup_on_mpv_render_update = 0;
 static Uint32 g_wakeup_on_mpv_events        = 0;
 static Uint32 g_wakeup_on_export_done       = 0;
+static Uint32 g_wakeup_on_export_progress   = 0;
+
+// Export watchdog: an ffmpeg that writes no new frames for this long is treated as hung,
+// killed and started again, up to EXPORT_MAX_ATTEMPTS times in all.
+static constexpr ULONGLONG EXPORT_STALL_TIMEOUT_MS = 15000;
+static constexpr int       EXPORT_MAX_ATTEMPTS     = 3;
 
 struct RoutingConfig {
     std::string input_root  = "C:\\Users\\Andy\\Videos\\Radeon ReLive";
@@ -95,13 +102,17 @@ struct AppState {
     bool  loop_clip  = false; // When true, loops strictly between trim_start and trim_end
     bool  use_gpu    = true;  // "Fast (GPU)" toggle: encode exports on the GPU instead of the CPU
 
-    // The export thread only touches export_Result; everything else is UI-thread only
+    // The export thread only touches export_Result and export_progress; everything else is UI-thread only
     std::atomic<bool> is_exporting{false};
-    std::atomic<int>  export_Result{0}; // 0 = none, 1 = success, -1 = error
+    std::atomic<int>  export_Result{0};   // 0 = none, 1 = success, -1 = error, -2 = stalled (killed by the watchdog)
+    std::atomic<int>  export_progress{0}; // 0..1000 (tenths of a percent) of the clip encoded so far
     std::string       export_status_msg;
     std::string       export_out_path;
-    std::thread       export_thread;            // Waits on ffmpeg; joined when the export ends
-    HANDLE            export_process = nullptr; // ffmpeg process, so a quit can cancel it
+    std::string       export_args;               // ffmpeg arguments, kept so a stalled export can be rerun
+    double            export_clip_seconds = 0.0; // Length of the exported clip, for the percentage
+    int               export_attempt      = 0;   // 1 on the first try, 2+ after a stall
+    std::thread       export_thread;             // Watches ffmpeg; joined when the export ends
+    HANDLE            export_process = nullptr;  // ffmpeg process, so a quit can cancel it
 };
 
 // ============================================================================
@@ -429,6 +440,167 @@ static void toggle_pause(AppState& app) {
 // ============================================================================
 // Asynchronous FFmpeg Export
 // ============================================================================
+
+// Runs on the export thread: reads ffmpeg's -progress output to report the percentage, and kills
+// ffmpeg if it stops writing frames (it can hang outright, e.g. older builds seeking into AV1 clips).
+static void watch_export(AppState& app, HANDLE process, HANDLE progress_pipe, double clip_seconds) {
+    const double clip_us = std::max(clip_seconds, 0.001) * 1e6;
+    long long    best_frame   = -1;
+    long long    best_time_us = -1;
+    int          last_sent    = -1;
+    ULONGLONG    last_advance = GetTickCount64();
+    std::string  pending;
+
+    auto handle_line = [&](const std::string& line) {
+        auto value_of = [&](const char* key) -> const char* {
+            size_t len = std::strlen(key);
+            return line.compare(0, len, key) == 0 ? line.c_str() + len : nullptr;
+        };
+        if (const char* fv = value_of("frame=")) {
+            long long frame = std::strtoll(fv, nullptr, 10);
+            if (frame > best_frame) {
+                best_frame   = frame;
+                last_advance = GetTickCount64();
+            }
+        } else if (const char* v = value_of("out_time_us=")) { // "N/A" before the first frame parses as 0
+            long long t = std::strtoll(v, nullptr, 10);
+            if (t > best_time_us) {
+                best_time_us = t;
+                last_advance = GetTickCount64();
+                // Hold at 99.9% until ffmpeg actually exits successfully
+                int permille = static_cast<int>(std::clamp(t / clip_us * 1000.0, 0.0, 999.0));
+                app.export_progress.store(permille);
+                if (permille / 10 != last_sent / 10) { // Redraw once per whole percent
+                    last_sent = permille;
+                    SDL_Event ev{};
+                    ev.type = g_wakeup_on_export_progress;
+                    SDL_PushEvent(&ev);
+                }
+            }
+        }
+    };
+
+    auto drain_pipe = [&]() {
+        DWORD avail = 0;
+        while (PeekNamedPipe(progress_pipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            char  buf[4096];
+            DWORD got = 0;
+            if (!ReadFile(progress_pipe, buf, std::min<DWORD>(avail, sizeof(buf)), &got, nullptr) || got == 0) {
+                break;
+            }
+            pending.append(buf, got);
+        }
+        size_t nl;
+        while ((nl = pending.find('\n')) != std::string::npos) {
+            std::string line = pending.substr(0, nl);
+            pending.erase(0, nl + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            handle_line(line);
+        }
+    };
+
+    bool stalled = false;
+    while (true) {
+        DWORD wait = WaitForSingleObject(process, 250);
+        drain_pipe();
+        if (wait != WAIT_TIMEOUT) break; // Exited (or was terminated by a cancel)
+        if (GetTickCount64() - last_advance > EXPORT_STALL_TIMEOUT_MS) {
+            stalled = true;
+            TerminateProcess(process, 1);
+            WaitForSingleObject(process, 5000);
+            break;
+        }
+    }
+    drain_pipe();
+    CloseHandle(progress_pipe);
+
+    DWORD exit_code = 1;
+    bool  ok = !stalled && GetExitCodeProcess(process, &exit_code) && exit_code == 0;
+    app.export_Result.store(ok ? 1 : (stalled ? -2 : -1));
+
+    SDL_Event ev{};
+    ev.type = g_wakeup_on_export_done;
+    SDL_PushEvent(&ev);
+}
+
+// Starts ffmpeg with app.export_args plus a thread that watches it. Runs on the UI thread so the
+// app owns the process handle (needed to cancel on quit). Returns false if ffmpeg could not start.
+static bool launch_export_process(AppState& app) {
+    // ffmpeg's -progress report comes back through this pipe; stdin and stderr go to NUL
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE progress_read = nullptr, progress_write = nullptr;
+    if (!CreatePipe(&progress_read, &progress_write, &sa, 0)) {
+        return false;
+    }
+    SetHandleInformation(progress_read, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             &sa, OPEN_EXISTING, 0, nullptr);
+    if (nul == INVALID_HANDLE_VALUE) {
+        CloseHandle(progress_read);
+        CloseHandle(progress_write);
+        return false;
+    }
+
+    // Hand ffmpeg exactly these two handles, not every inheritable handle the app has open
+    HANDLE inherit[2] = {progress_write, nul};
+    SIZE_T attr_size  = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+    std::vector<char> attr_buf(attr_size);
+    auto attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+    bool attrs_ready = InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size) != FALSE;
+    bool handles_set = attrs_ready &&
+                       UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                                 inherit, sizeof(inherit), nullptr, nullptr);
+
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb         = sizeof(si);
+    si.StartupInfo.dwFlags    = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput  = nul;
+    si.StartupInfo.hStdOutput = progress_write;
+    si.StartupInfo.hStdError  = nul;
+    si.lpAttributeList        = attrs;
+
+    std::wstring wcmd = utf8_to_wide("ffmpeg.exe -nostats -progress pipe:1 " + app.export_args);
+    PROCESS_INFORMATION pi{};
+    BOOL launched = handles_set && CreateProcessW(
+        nullptr,
+        wcmd.data(), // Command line (modifiable buffer required by CreateProcessW)
+        nullptr,
+        nullptr,
+        TRUE, // Limited to the handle list above
+        CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+        nullptr,
+        nullptr,
+        &si.StartupInfo,
+        &pi
+    );
+
+    if (attrs_ready) DeleteProcThreadAttributeList(attrs);
+    CloseHandle(progress_write); // ffmpeg holds its own copy; ours would keep the pipe open forever
+    CloseHandle(nul);
+    if (!launched) {
+        CloseHandle(progress_read);
+        return false;
+    }
+    CloseHandle(pi.hThread);
+
+    app.export_process = pi.hProcess;
+    app.export_progress.store(0);
+    app.export_thread = std::thread(watch_export, std::ref(app), pi.hProcess, progress_read,
+                                    app.export_clip_seconds);
+    return true;
+}
+
+// Deletes an unfinished export file (ffmpeg's handle can take a moment to release after termination)
+static void delete_partial_export(const std::string& path_u8) {
+    fs::path partial = fs::u8path(path_u8);
+    std::error_code ec;
+    for (int attempt = 0; attempt < 20 && fs::exists(partial, ec); ++attempt) {
+        if (fs::remove(partial, ec)) break;
+        Sleep(50);
+    }
+}
+
 static void start_export_async(AppState& app, ExportPreset preset) {
     if (app.is_exporting.load() || !app.file_loaded || app.current_file.empty()) {
         return;
@@ -497,49 +669,19 @@ static void start_export_async(AppState& app, ExportPreset preset) {
         replace_all(args, "{maxrate}", std::to_string(kbps * 3 / 2) + "k");
     }
 
-    // Launch ffmpeg here on the UI thread so the app owns the process handle (needed to cancel on quit)
-    std::wstring wcmd = utf8_to_wide("ffmpeg.exe " + args);
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
+    app.export_args         = args;
+    app.export_clip_seconds = static_cast<double>(app.trim_end - app.trim_start);
+    app.export_out_path     = out_path.u8string(); // The exact (deduplicated) file this export writes
+    app.export_attempt      = 1;
 
-    BOOL launched = CreateProcessW(
-        nullptr,
-        wcmd.data(), // Command line (modifiable buffer required by CreateProcessW)
-        nullptr,
-        nullptr,
-        FALSE,
-        CREATE_NO_WINDOW,
-        nullptr,
-        nullptr,
-        &si,
-        &pi
-    );
-    if (!launched) {
+    if (!launch_export_process(app)) {
         app.export_Result.store(-1);
         app.export_status_msg = "Export Failed (check ffmpeg in PATH)";
         return;
     }
-    CloseHandle(pi.hThread);
-
     app.is_exporting.store(true);
     app.export_Result.store(0);
     app.export_status_msg = label;
-    app.export_out_path   = out_path.u8string(); // The exact (deduplicated) file this export writes
-    app.export_process    = pi.hProcess;
-
-    // Background thread only waits for ffmpeg and reports the result;
-    // the UI thread updates the message and cleans up when it handles the done event
-    app.export_thread = std::thread([&app, process = pi.hProcess]() {
-        WaitForSingleObject(process, INFINITE);
-        DWORD exit_code = 1;
-        bool ok = GetExitCodeProcess(process, &exit_code) && exit_code == 0;
-        app.export_Result.store(ok ? 1 : -1);
-
-        SDL_Event ev{};
-        ev.type = g_wakeup_on_export_done;
-        SDL_PushEvent(&ev);
-    });
 }
 
 // Joins the wait thread and closes the ffmpeg handle once the process has exited
@@ -566,13 +708,38 @@ static void cancel_export(AppState& app) {
     // If ffmpeg happened to finish while the box was open, keep the completed clip.
     // Otherwise delete only this export's own file; earlier clips (e.g. name.mp4 when this is name_2.mp4) are untouched.
     if (app.export_Result.load() != 1) {
-        fs::path partial = fs::u8path(app.export_out_path);
-        std::error_code ec;
-        // ffmpeg's file handle can take a moment to release after termination
-        for (int attempt = 0; attempt < 20 && fs::exists(partial, ec); ++attempt) {
-            if (fs::remove(partial, ec)) break;
-            Sleep(50);
+        delete_partial_export(app.export_out_path);
+    }
+}
+
+// UI thread, on the export thread's done event: report the result, or rerun ffmpeg if it stalled
+static void handle_export_done(AppState& app) {
+    if (!app.is_exporting.load()) {
+        return; // Already cleaned up by a cancel-on-quit
+    }
+    finish_export(app);
+
+    int result = app.export_Result.load();
+    if (result == -2 && app.export_attempt < EXPORT_MAX_ATTEMPTS) {
+        // ffmpeg hung; -y in the arguments makes the rerun overwrite the partial file
+        ++app.export_attempt;
+        if (launch_export_process(app)) {
+            app.is_exporting.store(true);
+            app.export_Result.store(0);
+            return;
         }
+        app.export_Result.store(-1);
+        result = -1;
+    }
+
+    if (result == 1) {
+        app.export_status_msg = "Saved -> " + app.export_out_path;
+    } else if (result == -2) {
+        delete_partial_export(app.export_out_path);
+        app.export_status_msg = "Export Failed (ffmpeg froze " + std::to_string(EXPORT_MAX_ATTEMPTS) +
+                                " times; try again or turn off Fast (GPU))";
+    } else {
+        app.export_status_msg = "Export Failed (check ffmpeg in PATH)";
     }
 }
 
@@ -625,6 +792,7 @@ int main(int argc, char* argv[]) {
     g_wakeup_on_mpv_render_update = SDL_RegisterEvents(1);
     g_wakeup_on_mpv_events        = SDL_RegisterEvents(1);
     g_wakeup_on_export_done       = SDL_RegisterEvents(1);
+    g_wakeup_on_export_progress   = SDL_RegisterEvents(1);
 
     // Initialize Dear ImGui
     IMGUI_CHECKVERSION();
@@ -793,12 +961,9 @@ int main(int argc, char* argv[]) {
                         }
                     }
                 } else if (event.type == g_wakeup_on_export_done) {
-                    if (app.is_exporting.load()) { // Not already cleaned up by a cancel-on-quit
-                        finish_export(app);
-                        app.export_status_msg = (app.export_Result.load() == 1)
-                            ? ("Saved -> " + app.export_out_path)
-                            : "Export Failed (check ffmpeg in PATH)";
-                    }
+                    handle_export_done(app);
+                    redraw = true;
+                } else if (event.type == g_wakeup_on_export_progress) {
                     redraw = true;
                 } else if (event.type == SDL_MOUSEMOTION ||
                            event.type == SDL_MOUSEBUTTONDOWN ||
@@ -959,7 +1124,15 @@ int main(int argc, char* argv[]) {
 
             ImGui::SameLine();
             if (app.is_exporting.load()) {
-                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.2f, 1.0f), "%s", app.export_status_msg.c_str());
+                int pct = app.export_progress.load() / 10;
+                if (app.export_attempt > 1) {
+                    ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.2f, 1.0f), "%s %d%%  (ffmpeg froze, retry %d/%d)",
+                                       app.export_status_msg.c_str(), pct,
+                                       app.export_attempt - 1, EXPORT_MAX_ATTEMPTS - 1);
+                } else {
+                    ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.2f, 1.0f), "%s %d%%",
+                                       app.export_status_msg.c_str(), pct);
+                }
             } else if (!app.export_status_msg.empty()) {
                 ImVec4 color = (app.export_Result.load() == 1)
                                    ? ImVec4(0.3f, 1.0f, 0.4f, 1.0f)
